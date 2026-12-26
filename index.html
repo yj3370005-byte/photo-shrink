@@ -57,6 +57,7 @@
 </div>
 
 <p id="total" role="status"></p>
+<p id="where" hidden>저장 폴더: <b id="path"></b> <button id="move">위치 변경</button></p>
 <div id="bar">
   <button id="share" disabled hidden>공유·사진첩</button>
   <button id="folder" disabled hidden>폴더에 모두 저장</button>
@@ -149,8 +150,7 @@ async function render() {
 }
 
 // 같은 이름이 있으면 뒤에 (1), (2)를 붙여 서로 덮어쓰지 않게 함
-const uniqueNames = names => {
-  const used = new Set();
+const uniqueNames = (names, used = new Set()) => {
   return names.map(full => {
     const dot = full.lastIndexOf('.'), base = dot > 0 ? full.slice(0, dot) : full, ext = dot > 0 ? full.slice(dot) : '';
     let name = full;
@@ -160,12 +160,13 @@ const uniqueNames = names => {
   });
 };
 
-// 고른 폴더 안에 새 폴더를 만들어 한 번에 저장. 매번 새 폴더라 원본이나 이전 결과를 덮어쓰지 않음
+// 항상 "줄인 사진" 폴더 하나에만 저장 (없으면 생성). 이미 있는 파일은 덮어쓰지 않고 번호를 붙임
+const FOLDER = '줄인 사진';
 async function saveToFolder(list, parent, progress) {
-  const p = n => String(n).padStart(2, '0'), d = new Date();
-  const folder = `줄인 사진 ${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
-  const dir = await parent.getDirectoryHandle(folder, { create: true });
-  const names = uniqueNames(list.map(r => r.name));
+  const dir = parent.name === FOLDER ? parent : await parent.getDirectoryHandle(FOLDER, { create: true });
+  const used = new Set();
+  for await (const name of dir.keys()) used.add(name.toLowerCase());
+  const names = uniqueNames(list.map(r => r.name), used);
   let next = 0, done = 0;
   const lane = async () => {
     while (next < list.length) {
@@ -175,8 +176,22 @@ async function saveToFolder(list, parent, progress) {
     }
   };
   await Promise.all([lane(), lane(), lane(), lane()]);
-  return folder;
 }
+
+// 고른 위치를 브라우저에 기억 (폴더 핸들은 IndexedDB에만 저장 가능). 실패해도 매번 고르면 되므로 무시
+const store = (mode, act) => new Promise(done => {
+  try {
+    const open = indexedDB.open('photo-shrink', 1);
+    open.onupgradeneeded = () => open.result.createObjectStore('kv');
+    open.onerror = () => done();
+    open.onsuccess = () => {
+      try {
+        const q = act(open.result.transaction('kv', mode).objectStore('kv'));
+        q.onsuccess = () => done(q.result); q.onerror = () => done();
+      } catch { done(); }
+    };
+  } catch { done(); }
+});
 
 function save(r) {
   const a = document.createElement('a');
@@ -197,19 +212,36 @@ $('all').onclick = async () => {
 // 폴더 저장을 지원하는 브라우저(크롬·엣지)에서는 낱개 다운로드 대신 폴더 저장을 보여줌
 const canFolder = 'showDirectoryPicker' in window;
 $('folder').hidden = !canFolder; $('all').hidden = canFolder;
+let parent;
+const where = () => parent.name === FOLDER ? FOLDER : `${parent.name} › ${FOLDER}`;
+const setParent = h => { parent = h; $('where').hidden = !h; if (h) $('path').textContent = where(); };
+if (canFolder) store('readonly', s => s.get('parent')).then(h => { if (h && !parent) setParent(h); });
+async function pick() {
+  try {
+    const h = await showDirectoryPicker({ mode: 'readwrite', startIn: 'pictures' });
+    setParent(h); store('readwrite', s => s.put(h, 'parent'));
+    return true;
+  } catch (e) {
+    if (e.name !== 'AbortError') { $('total').textContent = '폴더를 열 수 없어 낱개 저장 버튼을 표시했습니다.'; $('all').hidden = false; }
+    return false;
+  }
+}
+$('move').onclick = pick;
 $('folder').onclick = async () => {
   const list = [...results];
-  let parent;
-  try { parent = await showDirectoryPicker({ mode: 'readwrite', startIn: 'pictures' }); }
-  catch (e) {
-    if (e.name !== 'AbortError') { $('total').textContent = '폴더를 열 수 없어 낱개 저장 버튼을 표시했습니다.'; $('all').hidden = false; }
+  if (!parent) { if (!await pick()) return; }
+  else if (await parent.requestPermission({ mode: 'readwrite' }) !== 'granted') {
+    $('total').textContent = '폴더 저장 권한이 필요합니다. 다시 눌러 허용해 주세요.';
     return;
   }
   $('folder').disabled = true;
   try {
-    const name = await saveToFolder(list, parent, n => $('folder').textContent = `${n} / ${list.length}`);
-    $('total').textContent = `✅ ${list.length}장을 "${parent.name}" 안의 "${name}" 폴더에 저장했습니다`;
-  } catch (e) { $('total').textContent = `⚠ 저장이 중간에 멈췄습니다. 일부만 저장됐을 수 있습니다 (${e.message})`; }
+    await saveToFolder(list, parent, n => $('folder').textContent = `${n} / ${list.length}`);
+    $('total').textContent = `✅ ${list.length}장을 "${where()}" 폴더에 저장했습니다`;
+  } catch (e) {
+    if (e.name === 'NotFoundError') { setParent(); $('total').textContent = '⚠ 저장 위치를 찾을 수 없습니다. 버튼을 다시 눌러 위치를 골라주세요.'; }
+    else $('total').textContent = `⚠ 저장이 중간에 멈췄습니다. 일부만 저장됐을 수 있습니다 (${e.message})`;
+  }
   $('folder').textContent = '폴더에 모두 저장'; $('folder').disabled = !results.length;
 };
 // 폰: 공유 창에서 사진첩 저장·카톡 전송
