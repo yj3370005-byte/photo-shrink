@@ -28,7 +28,7 @@
     select, button { min-height: 44px; }
     #bar { position: fixed; inset: auto 0 0; display: flex; gap: .5rem; background: Canvas; border-top: 1px solid #8884;
       padding: .6rem 1rem calc(.6rem + env(safe-area-inset-bottom)); }
-    #bar button { flex: 1; padding: .3rem; }
+    #bar button { flex: auto; padding: .3rem; font-size: .95rem; white-space: nowrap; }
   }
 </style>
 
@@ -59,13 +59,15 @@
 <p id="total" role="status"></p>
 <div id="bar">
   <button id="share" disabled hidden>공유·사진첩</button>
+  <button id="folder" disabled hidden>폴더에 모두 저장</button>
   <button id="all" disabled>모두 저장</button>
-  <button id="clear">목록 비우기</button>
+  <button id="clear">비우기</button>
 </div>
 <ul id="list"></ul>
 
 <script>
 const $ = id => document.getElementById(id);
+const coarse = matchMedia('(pointer: coarse)').matches;
 let files = [], results = [], run = 0;
 
 const fmt = b => b < 1048576 ? (b / 1024).toFixed(0) + ' KB' : (b / 1048576).toFixed(1) + ' MB';
@@ -109,34 +111,71 @@ async function render() {
   results.forEach(r => URL.revokeObjectURL(r.url));
   results = [];
   $('list').replaceChildren();
-  $('all').disabled = $('share').disabled = true;
+  $('all').disabled = $('share').disabled = $('folder').disabled = true;
   $('total').textContent = '';
-  let before = 0, after = 0;
-  for (const [i, f] of files.entries()) {
-    $('total').textContent = `처리 중… ${i + 1} / ${files.length}`;
+  let before = 0, after = 0, next = 0, done = 0;
+  const items = files.map(f => {
     const li = document.createElement('li'), text = document.createElement('span'), info = document.createElement('small');
-    text.append(f.name, info);
+    info.textContent = '대기 중'; text.append(f.name, info); li.append(text);
+    return { f, li, text, info };
+  });
+  $('list').append(...items.map(x => x.li));
+  const one = async i => {
+    const { f, li, text, info } = items[i];
     try {
       const r = await shrink(f, +$('max').value, $('quality').value / 100, $('type').value);
       if (id !== run) return;                               // 설정이 바뀌어 새 작업이 시작됨
       r.url = URL.createObjectURL(r.blob);
-      results.push(r);
+      results[i] = r;                                       // 끝나는 순서와 상관없이 넣은 순서 유지
       before += f.size; after += r.blob.size;
       info.textContent = r.kept ? `${fmt(f.size)} · 이미 충분히 작아서 원본 유지`
         : `${fmt(f.size)} → ${fmt(r.blob.size)} (${Math.round((1 - r.blob.size / f.size) * 100)}% 감소)` + (r.limited ? ' · 기기 한도로 해상도 축소됨' : '');
-      const img = new Image(); img.src = r.url; img.alt = '';
+      const img = new Image(); img.loading = 'lazy'; img.decoding = 'async'; img.alt = ''; img.src = r.url;
       const btn = document.createElement('button');
       btn.textContent = '저장'; btn.onclick = () => save(r);
       li.append(img, text, btn);
     } catch {
       if (id !== run) return;
       info.textContent = '⚠ 열 수 없는 파일입니다 (아이폰 HEIC는 JPG로 바꾼 뒤 넣어주세요)';
-      li.append(text);
     }
-    $('list').append(li);
-  }
+    $('total').textContent = `처리 중… ${++done} / ${items.length}`;
+  };
+  const lane = async () => { while (next < items.length && id === run) await one(next++); };
+  await Promise.all(Array.from({ length: coarse ? 2 : 4 }, lane)); // 폰은 메모리 때문에 2장씩
+  if (id !== run) return;
+  results = results.filter(Boolean);
   $('total').textContent = before ? `전체 ${fmt(before)} → ${fmt(after)} (${Math.round((1 - after / before) * 100)}% 감소)` : '';
-  $('all').disabled = $('share').disabled = !results.length;
+  $('all').disabled = $('share').disabled = $('folder').disabled = !results.length;
+}
+
+// 같은 이름이 있으면 뒤에 (1), (2)를 붙여 서로 덮어쓰지 않게 함
+const uniqueNames = names => {
+  const used = new Set();
+  return names.map(full => {
+    const dot = full.lastIndexOf('.'), base = dot > 0 ? full.slice(0, dot) : full, ext = dot > 0 ? full.slice(dot) : '';
+    let name = full;
+    for (let k = 1; used.has(name.toLowerCase()); k++) name = `${base} (${k})${ext}`;
+    used.add(name.toLowerCase());
+    return name;
+  });
+};
+
+// 고른 폴더 안에 새 폴더를 만들어 한 번에 저장. 매번 새 폴더라 원본이나 이전 결과를 덮어쓰지 않음
+async function saveToFolder(list, parent, progress) {
+  const p = n => String(n).padStart(2, '0'), d = new Date();
+  const folder = `줄인 사진 ${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+  const dir = await parent.getDirectoryHandle(folder, { create: true });
+  const names = uniqueNames(list.map(r => r.name));
+  let next = 0, done = 0;
+  const lane = async () => {
+    while (next < list.length) {
+      const i = next++, out = await (await dir.getFileHandle(names[i], { create: true })).createWritable();
+      await out.write(list[i].blob); await out.close();
+      progress(++done);
+    }
+  };
+  await Promise.all([lane(), lane(), lane(), lane()]);
+  return folder;
 }
 
 function save(r) {
@@ -147,10 +186,34 @@ const add = list => { files.push(...list); render(); };
 
 $('files').onchange = e => { add(e.target.files); e.target.value = ''; };
 $('all').onclick = async () => {
-  for (const r of [...results]) { save(r); await new Promise(t => setTimeout(t, 300)); } // 연속 다운로드 누락 방지
+  const list = [...results];
+  $('all').disabled = true;
+  for (const [i, r] of list.entries()) {
+    save(r); $('all').textContent = `${i + 1} / ${list.length}`;
+    await new Promise(t => setTimeout(t, 150));             // 연속 다운로드 누락 방지 (크롬은 초당 10개 제한)
+  }
+  $('all').textContent = '모두 저장'; $('all').disabled = !results.length;
+};
+// 폴더 저장을 지원하는 브라우저(크롬·엣지)에서는 낱개 다운로드 대신 폴더 저장을 보여줌
+const canFolder = 'showDirectoryPicker' in window;
+$('folder').hidden = !canFolder; $('all').hidden = canFolder;
+$('folder').onclick = async () => {
+  const list = [...results];
+  let parent;
+  try { parent = await showDirectoryPicker({ mode: 'readwrite', startIn: 'pictures' }); }
+  catch (e) {
+    if (e.name !== 'AbortError') { $('total').textContent = '폴더를 열 수 없어 낱개 저장 버튼을 표시했습니다.'; $('all').hidden = false; }
+    return;
+  }
+  $('folder').disabled = true;
+  try {
+    const name = await saveToFolder(list, parent, n => $('folder').textContent = `${n} / ${list.length}`);
+    $('total').textContent = `✅ ${list.length}장을 "${parent.name}" 안의 "${name}" 폴더에 저장했습니다`;
+  } catch (e) { $('total').textContent = `⚠ 저장이 중간에 멈췄습니다. 일부만 저장됐을 수 있습니다 (${e.message})`; }
+  $('folder').textContent = '폴더에 모두 저장'; $('folder').disabled = !results.length;
 };
 // 폰: 공유 창에서 사진첩 저장·카톡 전송
-$('share').hidden = !(matchMedia('(pointer: coarse)').matches && navigator.canShare?.({ files: [new File(['x'], 'x.jpg', { type: 'image/jpeg' })] }));
+$('share').hidden = !(coarse &&navigator.canShare?.({ files: [new File(['x'], 'x.jpg', { type: 'image/jpeg' })] }));
 $('share').onclick = async () => {
   try { await navigator.share({ files: results.map(r => new File([r.blob], r.name, { type: r.blob.type })) }); }
   catch (e) { if (e.name !== 'AbortError') $('total').textContent = '공유하지 못했습니다. 사진 수를 줄이거나 "모두 저장"을 써주세요.'; }
@@ -185,6 +248,7 @@ if (location.hash === '#test') (async () => {
     ok((await shrink(tiny, 0, .95, 'image/jpeg')).kept, '커지면 원본 유지');
     files = [png, new File(['x'], 'bad.heic')]; await render();
     ok(results.length === 1 && $('list').children.length === 2 && !$('all').disabled, '목록');
+    ok(uniqueNames(['a.jpg', 'A.jpg', 'a (1).jpg', 'b']) + '' === 'a.jpg,A (1).jpg,a (1) (1).jpg,b', '이름 중복');
     document.title = 'TEST OK';
   } catch (e) { document.title = 'TEST FAIL: ' + e.message; }
 })();
